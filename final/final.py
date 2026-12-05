@@ -249,10 +249,10 @@ def render_final(args):
 
     scene = load_scene(args)
     app = final_app.FinalApp(scene)
-    predict_ss = device.load_compute_shader(app.device, 'final/predict_ss.slang', 'predict_ss')
-    # get_bounds = device.load_compute_shader(app.device, 'final/get_bounds.slang', 'get_bounds') (may not be needed)
+    predict_ss = device.load_compute_shader(app.device, 'final/predict_ss.slang', 'predict_ss') # implemented
+    get_bounds = device.load_compute_shader(app.device, 'final/get_bounds.slang', 'get_bounds') # implemented
     predict_fs = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'predict_fs')
-    get_forces = device.load_compute_shader(app.device, 'final/get_forces.slang', 'get_forces')
+    get_forces = device.load_compute_shader(app.device, 'final/get_forces.slang', 'get_forces') # implemented
     get_colors = device.load_compute_shader(app.device, 'final/get_colors.slang', 'get_colors')
     paint_cols = device.load_compute_shader(app.device, 'final/paint_cols.slang', 'paint_cols')
     numItrs = 3
@@ -264,7 +264,7 @@ def render_final(args):
             # solve for (temporary) fluid state using initial fluid state (fs0) and boundaries
             # solve for solid forces using temporary fluid state and boundaries
             # update predicted solid state (ss1) with prediction from initial solid state (ss0) and solid forces
-        #  get boundaries from predicted solid state (ss1) (may not be necessary directly, can get it from sphere data)
+        #  get boundaries from predicted solid state (ss1)
         # solve for predicted fluid state (fs1) using initial fluid state (fs0) and boundaries
         # solve for solid forces from predicted fluid state (fs1) and boundaries
         # solve for colors from predicted fluid state (fs1) and boundaries

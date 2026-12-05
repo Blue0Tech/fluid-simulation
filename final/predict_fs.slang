@@ -10,6 +10,7 @@ void predict_fs (uint tid : SV_DispatchThreadID,
     StructuredBuffer<Sphere> spheres, // no type for spheres yet
     float fluidDensity, // given constant
     float dynamicViscosity, // given constant
+    float dt,
     RWStructuredBuffer<float3> forcesOut) {
         if (tid >= numSpheres) { // does tid actually go up to this as expected?
             return;
