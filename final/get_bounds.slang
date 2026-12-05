@@ -1,0 +1,2 @@
+[shader("compute")]
+[numthreads(8, 8, 8)]

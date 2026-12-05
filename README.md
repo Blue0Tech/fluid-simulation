@@ -1,3 +1,6 @@
+# Final project
+This is the CSE 167 Fall 26 final project, by Pruthvi Shrikaanth and Tanaya Joshi. It is a fluid simulation with solids passing through it.
+
 # balboa
 UCSD CSE 167 codebase
 https://cseweb.ucsd.edu/~tzli/cse167/

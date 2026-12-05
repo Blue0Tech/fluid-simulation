@@ -1,0 +1,11 @@
+[shader("compute")]
+[numthreads(8, 8, 8)]
+void predict_ss (uint tid : SV_DispatchThreadID,
+    uint numSpheres,
+    StructuredBuffer<Sphere> spheres, // no type for spheres yet
+    StructuredBuffer<float3> forces,
+    RWStructuredBuffer<Sphere> spheresOut) {
+        if (tid >= numSpheres) { // does tid actually go up to this as expected?
+            return;
+        }
+    }
