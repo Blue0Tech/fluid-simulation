@@ -1,3 +1,15 @@
+import final_common;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void clear_cell_blocked(
+    uint tid : SV_DispatchThreadID,
+    uint numCells,
+    RWStructuredBuffer<int> cellBlocked) {
+    if (tid >= numCells) return;
+    cellBlocked[tid] = -1;
+}
+
 [shader("compute")]
 [numthreads(8, 1, 1)]
 void get_bounds(uint tid : SV_DispatchThreadID,
@@ -5,8 +17,8 @@ void get_bounds(uint tid : SV_DispatchThreadID,
     float3 gridStart, // start position within scene
     float3 cellSize,
     uint numSpheres,
-    StructuredBuffer<Sphere> spheres, // no type for spheres yet
-    RWStructuredBuffer<bool> cellBlocked) {
+    StructuredBuffer<Sphere> spheres,
+    RWStructuredBuffer<int> cellBlocked) {
     if (tid >= numSpheres) { // does tid actually go up to this as expected?
         return;
     }
@@ -27,7 +39,7 @@ void get_bounds(uint tid : SV_DispatchThreadID,
                 uint index = x + y * containerDimensions.x + z * containerDimensions.x * containerDimensions.y;
                 float3 center = gridStart + float3(x * cellSize.x, y * cellSize.y, z * cellSize.z) + 0.5 * cellSize;
                 if (length(center - sphere.center) <= sphere.radius) {
-                    cellBlocked[index] = true;
+                    cellBlocked[index] = tid;
                 }
             }
         }

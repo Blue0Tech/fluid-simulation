@@ -1,8 +1,22 @@
+import final_common;
+
 [shader("compute")]
-[numthreads(8, 8, 8)]
+[numthreads(8, 1, 1)]
+void combine_forces(
+    uint tid : SV_DispatchThreadID,
+    uint numSpheres,
+    StructuredBuffer<float3> externalForces,
+    StructuredBuffer<float3> fluidForces,
+    RWStructuredBuffer<float3> forcesOut) {
+    if (tid >= numSpheres) return;
+    forcesOut[tid] = externalForces[tid] + fluidForces[tid];
+}
+
+[shader("compute")]
+[numthreads(8, 1, 1)]
 void predict_ss (uint tid : SV_DispatchThreadID,
     uint numSpheres,
-    StructuredBuffer<Sphere> spheres, // no type for spheres yet
+    StructuredBuffer<Sphere> spheres,
     StructuredBuffer<float3> forces,
     float dt,
     RWStructuredBuffer<Sphere> spheresOut) {

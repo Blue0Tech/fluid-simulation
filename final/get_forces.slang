@@ -1,85 +1,23 @@
-// trilinear interpolation of fluid velocity, exclude solid cells
-bool samFluVel(float3 p, uint3 dims, float3 gridStart, float3 h, StructuredBuffer<float3> vels,
-    StructuredBuffer<bool> blocked, out float3 result) {
-    float3 q = (p - gridStart) / h - 0.5;
-    int3 base = (int3)floor(q);
-    float3 f = q - float3(base);
-    result = 0;
-    float weightSum = 0;
-    for (int z = 0; z <= 1; z++)
-    for (int y = 0; y <= 1; y++)
-    for (int x = 0; x <= 1; x++)
-    {
-        int3 c = base + int3(x, y, z);
-        if (any(c < 0) || any(c >= int3(dims)))
-            continue;
-        uint idx = c.x + dims.x * (c.y + dims.y * c.z);
-        if (blocked[idx])
-            continue;
-        float3 w = float3(
-            x == 0 ? 1-f.x : f.x,
-            y == 0 ? 1-f.y : f.y,
-            z == 0 ? 1-f.z : f.z
-        );
-        float weight = w.x * w.y * w.z;
-        result += vels[idx] * weight;
-        weightSum += weight;
-    }
-    if (weightSum < 1e-6)
-        return false;
-    result /= weightSum;
-    return true;
-}
-
-// fill in missing velocities inside sphere by projecting itself outside, relative to surface
-bool samSphVel(float3 p, Sphere sphere, uint3 dims,
-    float3 gridStart, float3 h, StructuredBuffer<float3> vels,
-    StructuredBuffer<uint> blocked, out float3 result)
-{
-    float3 r = p - sphere.center;
-    float d = length(r);
-
-    if (d < sphere.radius)
-    {
-        if (d < 1e-6)
-            return false;
-
-        float3 n = r / d;
-
-        float3 reflected = p - 2.0 * (d - sphere.radius) * n;
-
-        float3 fluidVelocity;
-
-        if (!samFluVel(reflected, dims, gridStart, h,
-            vels, blocked, fluidVelocity))
-            return false;
-
-        result = 2.0 * sphere.velocity - fluidVelocity;
-        return true;
-    }
-
-    return samFluVel(p, dims, gridStart, h,
-        vels, blocked, result);
-}
+import final_common;
 
 // estimate fluid velocity Jacobian with central differences
 bool samVelJ(float3 p, Sphere sphere, uint3 dims,
     float3 gridStart, float3 h, StructuredBuffer<float3> vels,
-    StructuredBuffer<uint> blocked, out float3x3 J)
+    StructuredBuffer<int> blocked, out float3x3 J)
 {
     float3 xp, xm, yp, ym, zp, zm;
 
-    if (!samWallVel(p + float3(h.x,0,0), sphere, dims,
+    if (!samSphVel(p + float3(h.x,0,0), sphere, dims,
         gridStart, h, vels, blocked, xp)) return false;
-    if (!samWallVel(p - float3(h.x,0,0), sphere, dims,
+    if (!samSphVel(p - float3(h.x,0,0), sphere, dims,
         gridStart, h, vels, blocked, xm)) return false;
-    if (!samWallVel(p + float3(0,h.y,0), sphere, dims,
+    if (!samSphVel(p + float3(0,h.y,0), sphere, dims,
         gridStart, h, vels, blocked, yp)) return false;
-    if (!samWallVel(p - float3(0,h.y,0), sphere, dims,
+    if (!samSphVel(p - float3(0,h.y,0), sphere, dims,
         gridStart, h, vels, blocked, ym)) return false;
-    if (!samWallVel(p + float3(0,0,h.z), sphere, dims,
+    if (!samSphVel(p + float3(0,0,h.z), sphere, dims,
         gridStart, h, vels, blocked, zp)) return false;
-    if (!samWallVel(p - float3(0,0,h.z), sphere, dims,
+    if (!samSphVel(p - float3(0,0,h.z), sphere, dims,
         gridStart, h, vels, blocked, zm)) return false;
 
     float3 dUdx = (xp - xm) / (2*h.x);
@@ -104,10 +42,11 @@ void get_forces (uint tid : SV_DispatchThreadID,
     StructuredBuffer<float3> cellVelocities,
     StructuredBuffer<float> cellPressures,
     uint numSpheres,
-    StructuredBuffer<Sphere> spheres, // no type for spheres yet
+    StructuredBuffer<Sphere> spheres,
     float fluidDensity, // given constant
     float dynamicViscosity, // given constant,
-    StructuredBuffer<bool> cellBlocked,
+    float dt,
+    StructuredBuffer<int> cellBlocked,
     RWStructuredBuffer<float3> forcesOut) {
     if (tid >= numSpheres) { // does tid actually go up to this as expected?
         return;
@@ -129,7 +68,7 @@ void get_forces (uint tid : SV_DispatchThreadID,
                 // only work with cells at surface of sphere
                 uint cellIndex = x + y * containerDimensions.x + z * containerDimensions.x * containerDimensions.y;
                 float3 cellCenter = gridStart + float3(x + 0.5, y + 0.5, z + 0.5) * cellSize;
-                float3 r = sphere.center - cellCenter;
+                float3 r = cellCenter - sphere.center;
                 float distance = length(r);
                 if (distance < 1e-6) continue;
                 float3 normal = r / distance;
@@ -139,14 +78,14 @@ void get_forces (uint tid : SV_DispatchThreadID,
                 if (abs(signedDistance) > halfProjectedWidth) continue;
                 float3 surfacePosition = sphere.center + sphere.radius * normal;
                 if (signedDistance < 0) continue;
-                if (cellBlocked[cellIndex]) continue;
+                if (cellBlocked[cellIndex] >= 0) continue;
                 // find force due to pressure and viscosity
                 float cellVolume = cellSize.x * cellSize.y * cellSize.z;
                 float area = cellVolume / projectedWidth;
-                float pressure = cellPressures[cellIndex];
-                float3 fluidVelocity = cellVelocities[cellIndex];
+                float pressure = fluidDensity * cellPressures[cellIndex] / dt;
                 float3 pressureForce = -pressure * area * normal;
-                float3x3 velJ = samVelJ(surfacePosition, sphere.velocity);
+                float3x3 velJ;
+                if(!samVelJ(surfacePosition, sphere, containerDimensions, gridStart, cellSize, cellVelocities, cellBlocked, velJ)) continue;
                 float3 viscousForce = dynamicViscosity * area * mul(velJ + transpose(velJ), normal);
                 totalForce += pressureForce + viscousForce;
             }

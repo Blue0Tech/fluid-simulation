@@ -27,246 +27,397 @@ def load_scene(args):
     scene = module['make_scene']()
     return scene
 
-def hw4_5(args):
-    # 4.5: collision with static geometry
-
-    scene = load_scene(args)
-    app = final_app.FinalApp(scene)
-    num_particles = app.num_particles
-    substeps = scene.get('substeps', 4)
-    iterations = scene.get('iterations', 10)
-    dt = FRAME_DT / substeps
-
-    row_ptr, neighbors, neighbor_rest = build_csr(
-        num_particles, scene['constraint_edges'], scene['rest_lengths'])
-
-    old_positions = buffer.structured_typed_buffer_from_numpy(
-        app.device, scene['positions'].copy(), 'float3')
-    scratch_positions = buffer.structured_typed_buffer_from_numpy(
-        app.device, scene['positions'].copy(), 'float3')
-    row_ptr_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, row_ptr, 'uint')
-    neighbor_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, neighbors, 'uint')
-    neighbor_rest_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, neighbor_rest, 'float')
-    # One contact per particle
-    contact_planes = buffer.structured_typed_buffer_from_numpy(
-        app.device, np.zeros((num_particles, 4), dtype=np.float32), 'float4')
-
-    collision_distance = float(scene['collision_distance'])
-    contact_margin = float(scene['contact_margin'])
-
-    predict = device.load_compute_shader(
-        app.device, 'hw4/hw4_2.slang', 'predict')
-    detect = device.load_compute_shader(
-        app.device, 'hw4/hw4_5.slang', 'detect_collision')
-    project = device.load_compute_shader(
-        app.device, 'hw4/hw4_5.slang', 'project_constraints')
-    update = device.load_compute_shader(
-        app.device, 'hw4/hw4_5.slang', 'update_velocity')
-
-    def step(command_encoder):
-        nonlocal scratch_positions
-        for _ in range(substeps):
-            # Predict position
-            predict.kernel.dispatch(
-                thread_count=[num_particles, 1, 1],
-                command_encoder=command_encoder,
-                positions=app.positions, old_positions=old_positions,
-                velocities=app.velocities, inv_masses=app.inv_masses,
-                num_particles=num_particles, dt=dt)
-            command_encoder.global_barrier()
-
-            # Generate contact
-            detect.kernel.dispatch(
-                thread_count=[num_particles, 1, 1],
-                command_encoder=command_encoder,
-                positions=app.positions, inv_masses=app.inv_masses,
-                planes=app.planes, spheres=app.spheres,
-                contact_planes=contact_planes,
-                num_particles=num_particles,
-                num_planes=app.num_planes,
-                num_spheres=app.num_spheres,
-                collision_distance=collision_distance,
-                contact_margin=contact_margin)
-            command_encoder.global_barrier()
-
-            # Project constraints using Jacobi iteration
-            src, dst = app.positions, scratch_positions
-            for _ in range(iterations):
-                project.kernel.dispatch(
-                    thread_count=[num_particles, 1, 1],
-                    command_encoder=command_encoder,
-                    positions_in=src, positions_out=dst,
-                    old_positions=old_positions,
-                    inv_masses=app.inv_masses,
-                    row_ptr=row_ptr_buffer, neighbors=neighbor_buffer,
-                    neighbor_rest=neighbor_rest_buffer,
-                    contact_planes=contact_planes,
-                    num_particles=num_particles,
-                    static_friction=scene['static_friction'],
-                    kinetic_friction=scene['kinetic_friction'])
-                command_encoder.global_barrier()
-                src, dst = dst, src
-            app.positions, scratch_positions = src, dst
-
-            # Update velocity
-            update.kernel.dispatch(
-                thread_count=[num_particles, 1, 1],
-                command_encoder=command_encoder,
-                positions=app.positions, old_positions=old_positions,
-                velocities=app.velocities, inv_masses=app.inv_masses,
-                num_particles=num_particles, dt=dt)
-            command_encoder.global_barrier()
-
-    run_final(app, step, args)
-
-def hw4_6(args):
-    # 4.6: static triangle mesh collision with stackless BVH
-
-    scene = load_scene(args)
-    app = final_app.FinalApp(scene)
-
-    predict = device.load_compute_shader(app.device, 'hw4/hw4_2.slang', 'predict')
-    detect = device.load_compute_shader(
-        app.device, 'hw4/hw4_6.slang', 'detect_collision')
-    project = device.load_compute_shader(
-        app.device, 'hw4/hw4_5.slang', 'project_constraints')
-    update = device.load_compute_shader(
-        app.device, 'hw4/hw4_5.slang', 'update_velocity')
-
-    num_particles = app.num_particles
-    substeps = scene.get('substeps', 4)
-    iterations = scene.get('iterations', 10)
-    dt = FRAME_DT / substeps
-
-    row_ptr, neighbors, neighbor_rest = build_csr(
-        num_particles, scene['constraint_edges'], scene['rest_lengths'])
-
-    old_positions = buffer.structured_typed_buffer_from_numpy(
-        app.device, scene['positions'].copy(), 'float3')
-    scratch_positions = buffer.structured_typed_buffer_from_numpy(
-        app.device, scene['positions'].copy(), 'float3')
-    row_ptr_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, row_ptr, 'uint')
-    neighbor_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, neighbors, 'uint')
-    neighbor_rest_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, neighbor_rest, 'float')
-    # One contact per particle
-    contact_planes = buffer.structured_typed_buffer_from_numpy(
-        app.device, np.zeros((num_particles, 4), dtype=np.float32), 'float4')
-
-    collision_distance = float(scene['collision_distance'])
-    contact_margin = float(scene['contact_margin'])
-
-    # Collision mesh buffers & BVH building
-    mesh = scene['collision_mesh']
-    mesh_vertices = np.ascontiguousarray(mesh['vertices'], dtype=np.float32)
-    mesh_vertex_normals = np.ascontiguousarray(mesh['vertex_normals'], dtype=np.float32)
-    mesh_triangles = np.ascontiguousarray(mesh['triangles'], dtype=np.uint32)
-    bvh_nodes = []
-    mesh_triangles = bvh.build_bvh(mesh_vertices, mesh_triangles, bvh_nodes)
-    mesh_vertices_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, mesh_vertices, 'float3')
-    mesh_vertex_normals_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, mesh_vertex_normals, 'float3')
-    mesh_triangles_buffer = buffer.structured_typed_buffer_from_numpy(
-        app.device, mesh_triangles, 'uint3')
-    bvh_nodes_buffer = buffer.create_structured_buffer(
-        app.device, detect.module.BVHNode, bvh_nodes)
-
-    # One contact per particle
-    contact_planes = buffer.structured_typed_buffer_from_numpy(
-        app.device, np.zeros((num_particles, 4), dtype=np.float32), 'float4')
-
-    collision_distance = float(scene['collision_distance'])
-    contact_margin = float(scene['contact_margin'])
-
-    def step(command_encoder):
-        nonlocal scratch_positions
-        for _ in range(substeps):
-            # Predict position
-            predict.kernel.dispatch(
-                thread_count=[num_particles, 1, 1],
-                command_encoder=command_encoder,
-                positions=app.positions, old_positions=old_positions,
-                velocities=app.velocities, inv_masses=app.inv_masses,
-                num_particles=num_particles, dt=dt)
-            command_encoder.global_barrier()
-
-            # Generate contact
-            detect.kernel.dispatch(
-                thread_count=[num_particles, 1, 1],
-                command_encoder=command_encoder,
-                positions=app.positions, inv_masses=app.inv_masses,
-                planes=app.planes, spheres=app.spheres,
-                mesh_vertices=mesh_vertices_buffer,
-                mesh_triangles=mesh_triangles_buffer,
-                mesh_vertex_normals=mesh_vertex_normals_buffer,
-                bvh_nodes=bvh_nodes_buffer,
-                contact_planes=contact_planes,
-                num_particles=num_particles,
-                num_planes=app.num_planes,
-                num_spheres=app.num_spheres,
-                num_bvh_nodes=len(bvh_nodes),
-                collision_distance=collision_distance,
-                contact_margin=contact_margin)
-            command_encoder.global_barrier()
-
-            # Project the constraints
-            src, dst = app.positions, scratch_positions
-            for _ in range(iterations):
-                project.kernel.dispatch(
-                    thread_count=[num_particles, 1, 1],
-                    command_encoder=command_encoder,
-                    positions_in=src, positions_out=dst,
-                    old_positions=old_positions,
-                    inv_masses=app.inv_masses,
-                    row_ptr=row_ptr_buffer, neighbors=neighbor_buffer,
-                    neighbor_rest=neighbor_rest_buffer,
-                    contact_planes=contact_planes,
-                    num_particles=num_particles,
-                    static_friction=scene['static_friction'],
-                    kinetic_friction=scene['kinetic_friction'])
-                command_encoder.global_barrier()
-                src, dst = dst, src
-            app.positions, scratch_positions = src, dst
-
-            # Reconstruct velocities
-            update.kernel.dispatch(
-                thread_count=[num_particles, 1, 1],
-                command_encoder=command_encoder,
-                positions=app.positions, old_positions=old_positions,
-                velocities=app.velocities, inv_masses=app.inv_masses,
-                num_particles=num_particles, dt=dt)
-            command_encoder.global_barrier()
-
-    run_final(app, step, args)
-
 def render_final(args):
 
     scene = load_scene(args)
-    app = final_app.FinalApp(scene)
-    predict_ss = device.load_compute_shader(app.device, 'final/predict_ss.slang', 'predict_ss') # implemented
-    get_bounds = device.load_compute_shader(app.device, 'final/get_bounds.slang', 'get_bounds') # implemented
-    predict_fs = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'predict_fs')
-    get_forces = device.load_compute_shader(app.device, 'final/get_forces.slang', 'get_forces') # implemented
+
+    # allow FinalApp to run without particle positions
+    app_scene = dict(scene)
+    if 'positions' not in app_scene:
+        app_scene['positions'] = np.zeros((1, 3), dtype=np.float32)
+        app_scene['show_particles'] = False
+
+    app = final_app.FinalApp(app_scene)
+
+    # load compute shaders
+    predict_ss = device.load_compute_shader(app.device, 'final/predict_ss.slang', 'predict_ss')
+    combine_forces = device.load_compute_shader(app.device, 'final/predict_ss.slang', 'combine_forces')
+    get_bounds = device.load_compute_shader(app.device, 'final/get_bounds.slang', 'get_bounds')
+    clear_cell_blocked = device.load_compute_shader(app.device, 'final/get_bounds.slang', 'clear_cell_blocked')
+    apply_forces = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'apply_forces')
+    diffuse_velocity = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'diffuse_velocity')
+    calc_divergence = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'calc_divergence')
+    pressure_jacobi = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'pressure_jacobi')
+    correct_velocity = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'correct_velocity')
+    advect_velocity = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'advect_velocity')
+    get_forces = device.load_compute_shader(app.device, 'final/get_forces.slang', 'get_forces')
     get_colors = device.load_compute_shader(app.device, 'final/get_colors.slang', 'get_colors')
-    paint_cols = device.load_compute_shader(app.device, 'final/paint_cols.slang', 'paint_cols')
-    numItrs = 3
-    # between iterations, store solid state, fluid state and solid forces (colors may not be needed)
+    # paint_cols is not loaded yet because it is not implemented
+
+    # scene parameters
+    nx, ny, nz = scene['container_dimensions']
+    container_dimensions = spy.uint3(nx, ny, nz)
+    grid_start = spy.float3(*scene['grid_start'])
+    cell_size = spy.float3(*scene['cell_size'])
+    num_cells = nx * ny * nz
+    num_spheres = len(scene['fluid_spheres'])
+    fluid_density = float(scene['fluid_density'])
+    dynamic_viscosity = float(scene['dynamic_viscosity'])
+    dt = FRAME_DT / scene.get('substeps', 1)
+    substeps = int(scene.get('substeps', 1))
+    coupling_iterations = int(scene.get('coupling_iterations', 6))
+    diffusion_iterations = int(scene.get('diffusion_iterations', 6))
+    pressure_iterations = int(scene.get('pressure_iterations', 20))
+
+    # create initial structured sphere buffers
+    sphere_type = predict_ss.module.Sphere
+
+    sphere_tensors = []
+    def make_sphere_buffer():
+        sphere_tensor = spy.Tensor.empty(
+            app.device,
+            shape=(num_spheres,),
+            dtype=sphere_type
+        )
+        cursor = sphere_tensor.cursor()
+        for i, s in enumerate(scene['fluid_spheres']):
+            cursor[i].write({
+                'center': spy.float3(*s['center']),
+                'radius': float(s['radius']),
+                'velocity': spy.float3(*s['velocity']),
+                'mass': float(s['mass']),
+                'color': spy.float4(*s['color'])
+            })
+        cursor.apply()
+        sphere_tensors.append(sphere_tensor)
+        return sphere_tensor.storage
+
+    spheres_ss0 = make_sphere_buffer()
+    spheres_ss1 = make_sphere_buffer()
+
+    # initialise external sphere forces
+    if scene.get('initial_sphere_forces') is not None:
+        external_force_data = np.ascontiguousarray(scene['initial_sphere_forces'], dtype=np.float32)
+    else:
+        gravity = np.asarray(scene.get('gravity', (0.0, -9.81, 0.0)), dtype=np.float32)
+        masses = np.asarray([s['mass'] for s in scene['fluid_spheres']], dtype=np.float32)
+        external_force_data = masses[:, None] * gravity[None, :]
+
+    external_forces = buffer.structured_typed_buffer_from_numpy(app.device, external_force_data, 'float3')
+    zero_sphere_forces = np.zeros((num_spheres, 3), dtype=np.float32)
+    fluid_forces = buffer.structured_typed_buffer_from_numpy(app.device, zero_sphere_forces.copy(), 'float3')
+    total_forces = buffer.structured_typed_buffer_from_numpy(app.device, external_force_data.copy(), 'float3')
+
+    # initialise fluid velocity buffers
+    initial_velocities = np.ascontiguousarray(scene['cell_velocities'], dtype=np.float32)
+    zero_velocities = np.zeros((num_cells, 3), dtype=np.float32)
+
+    cell_velocities_0 = buffer.structured_typed_buffer_from_numpy(app.device, initial_velocities, 'float3')
+    cell_velocities_1 = buffer.structured_typed_buffer_from_numpy(app.device, zero_velocities.copy(), 'float3')
+
+    velocity_after_forces = buffer.structured_typed_buffer_from_numpy(app.device, zero_velocities.copy(), 'float3')
+    diffusion_a = buffer.structured_typed_buffer_from_numpy(app.device, zero_velocities.copy(), 'float3')
+    diffusion_b = buffer.structured_typed_buffer_from_numpy(app.device, zero_velocities.copy(), 'float3')
+    velocity_corrected = buffer.structured_typed_buffer_from_numpy(app.device, zero_velocities.copy(), 'float3')
+    velocity_advected = buffer.structured_typed_buffer_from_numpy(app.device, zero_velocities.copy(), 'float3')
+    velocity_temporary = buffer.structured_typed_buffer_from_numpy(app.device, zero_velocities.copy(), 'float3')
+
+    # initialise pressure and divergence buffers
+    zero_scalars = np.zeros(num_cells, dtype=np.float32)
+    cell_divergence = buffer.structured_typed_buffer_from_numpy(app.device, zero_scalars.copy(), 'float')
+    pressure_a = buffer.structured_typed_buffer_from_numpy(app.device, zero_scalars.copy(), 'float')
+    pressure_b = buffer.structured_typed_buffer_from_numpy(app.device, zero_scalars.copy(), 'float')
+
+    # initialise solid boundary buffers
+    empty_blocked = np.full(num_cells, -1, dtype=np.int32)
+    cell_blocked_old = buffer.structured_typed_buffer_from_numpy(app.device, empty_blocked.copy(), 'int')
+    cell_blocked = buffer.structured_typed_buffer_from_numpy(app.device, empty_blocked.copy(), 'int')
+
+    # initialise cell colour buffers
+    initial_colors = np.ascontiguousarray(scene.get('cell_colors', np.zeros((num_cells, 4), dtype=np.float32)), dtype=np.float32)
+    cell_colors_0 = buffer.structured_typed_buffer_from_numpy(app.device, initial_colors, 'float4')
+    cell_colors_1 = buffer.structured_typed_buffer_from_numpy(app.device, np.zeros((num_cells, 4), dtype=np.float32), 'float4')
+
+    # rebuild solid boundaries from a sphere state
+    def build_bounds(command_encoder, sphere_states, blocked_buffer):
+        clear_cell_blocked.kernel.dispatch(
+            thread_count=[num_cells, 1, 1],
+            command_encoder=command_encoder,
+            numCells=num_cells,
+            cellBlocked=blocked_buffer)
+        command_encoder.global_barrier()
+
+        if num_spheres > 0:
+            get_bounds.kernel.dispatch(
+                thread_count=[num_spheres, 1, 1],
+                command_encoder=command_encoder,
+                containerDimensions=container_dimensions,
+                gridStart=grid_start,
+                cellSize=cell_size,
+                numSpheres=num_spheres,
+                spheres=sphere_states,
+                cellBlocked=blocked_buffer)
+            command_encoder.global_barrier()
+
+    # solve one fluid prediction using a particular solid state
+    def predict_fs(command_encoder, velocity_in, velocity_out, blocked_buffer, sphere_states):
+
+        # apply forces (just gravity)
+        apply_forces.kernel.dispatch(
+            thread_count=[nx, ny, nz],
+            command_encoder=command_encoder,
+            containerDimensions=container_dimensions,
+            cellVels=velocity_in,
+            cellBlocked=blocked_buffer,
+            numSpheres=num_spheres,
+            spheres=sphere_states,
+            dt=dt,
+            cellVelsOut=velocity_after_forces)
+        command_encoder.global_barrier()
+
+        # diffuse velocity (a few times, alternate velocity buffers)
+        velocity_src = velocity_after_forces
+        velocity_dst = diffusion_a
+        for _ in range(diffusion_iterations):
+            diffuse_velocity.kernel.dispatch(
+                thread_count=[nx, ny, nz],
+                command_encoder=command_encoder,
+                containerDimensions=container_dimensions,
+                gridStart=grid_start,
+                cellSize=cell_size,
+                cellVelocitiesBase=velocity_after_forces,
+                cellVelocitiesIter=velocity_src,
+                cellBlocked=blocked_buffer,
+                spheres=sphere_states,
+                fluidDensity=fluid_density,
+                dynamicViscosity=dynamic_viscosity,
+                dt=dt,
+                cellVelocitiesOut=velocity_dst)
+            command_encoder.global_barrier()
+            velocity_src = velocity_dst
+            velocity_dst = diffusion_b if velocity_dst is diffusion_a else diffusion_a
+
+        # calculate divergence
+        calc_divergence.kernel.dispatch(
+            thread_count=[nx, ny, nz],
+            command_encoder=command_encoder,
+            containerDimensions=container_dimensions,
+            gridStart=grid_start,
+            cellSize=cell_size,
+            cellVelocitiesIn=velocity_src,
+            cellBlocked=blocked_buffer,
+            spheres=sphere_states,
+            cellDivergenceOut=cell_divergence,
+            cellPressuresOut=pressure_a)
+        command_encoder.global_barrier()
+
+        # jacobi iteration for pressure
+        pressure_src, pressure_dst = pressure_a, pressure_b
+        for _ in range(pressure_iterations):
+            pressure_jacobi.kernel.dispatch(
+                thread_count=[nx, ny, nz],
+                command_encoder=command_encoder,
+                containerDimensions=container_dimensions,
+                cellSize=cell_size,
+                cellDivergence=cell_divergence,
+                cellPressuresIn=pressure_src,
+                cellBlocked=blocked_buffer,
+                cellPressuresOut=pressure_dst)
+            command_encoder.global_barrier()
+            pressure_src, pressure_dst = pressure_dst, pressure_src
+
+        # correct velocity with pressure
+        correct_velocity.kernel.dispatch(
+            thread_count=[nx, ny, nz],
+            command_encoder=command_encoder,
+            containerDimensions=container_dimensions,
+            cellSize=cell_size,
+            cellVelocitiesIn=velocity_src,
+            cellPressures=pressure_src,
+            cellBlocked=blocked_buffer,
+            numSpheres=num_spheres,
+            spheres=sphere_states,
+            cellVelocitiesOut=velocity_corrected)
+        command_encoder.global_barrier()
+
+        # advect velocity with itself
+        advect_velocity.kernel.dispatch(
+            thread_count=[nx, ny, nz],
+            command_encoder=command_encoder,
+            containerDimensions=container_dimensions,
+            gridStart=grid_start,
+            cellSize=cell_size,
+            cellVelocitiesIn=velocity_corrected,
+            cellBlocked=blocked_buffer,
+            spheres=sphere_states,
+            dt=dt,
+            cellVelocitiesOut=velocity_advected)
+        command_encoder.global_barrier()
+
+        # calculate divergence again
+        calc_divergence.kernel.dispatch(
+            thread_count=[nx, ny, nz],
+            command_encoder=command_encoder,
+            containerDimensions=container_dimensions,
+            gridStart=grid_start,
+            cellSize=cell_size,
+            cellVelocitiesIn=velocity_advected,
+            cellBlocked=blocked_buffer,
+            spheres=sphere_states,
+            cellDivergenceOut=cell_divergence,
+            cellPressuresOut=pressure_a)
+        command_encoder.global_barrier()
+
+        # jacobi iteration for pressure again
+        pressure_src, pressure_dst = pressure_a, pressure_b
+        for _ in range(pressure_iterations):
+            pressure_jacobi.kernel.dispatch(
+                thread_count=[nx, ny, nz],
+                command_encoder=command_encoder,
+                containerDimensions=container_dimensions,
+                cellSize=cell_size,
+                cellDivergence=cell_divergence,
+                cellPressuresIn=pressure_src,
+                cellBlocked=blocked_buffer,
+                cellPressuresOut=pressure_dst)
+            command_encoder.global_barrier()
+            pressure_src, pressure_dst = pressure_dst, pressure_src
+
+        # correct velocity with pressure again
+        correct_velocity.kernel.dispatch(
+            thread_count=[nx, ny, nz],
+            command_encoder=command_encoder,
+            containerDimensions=container_dimensions,
+            cellSize=cell_size,
+            cellVelocitiesIn=velocity_advected,
+            cellPressures=pressure_src,
+            cellBlocked=blocked_buffer,
+            numSpheres=num_spheres,
+            spheres=sphere_states,
+            cellVelocitiesOut=velocity_out)
+        command_encoder.global_barrier()
+
+        return pressure_src
+
     def step(command_encoder):
-        # predict solid state (ss1) from initial solid state (ss0) and solid forces (weight or propulsion from arrow keys, and initial solid forces)
-        for _ in range(numItrs):
-            # get boundaries from predicted solid state (ss1)
-            # solve for (temporary) fluid state using initial fluid state (fs0) and boundaries
-            # solve for solid forces using temporary fluid state and boundaries
-            # update predicted solid state (ss1) with prediction from initial solid state (ss0) and solid forces
-        #  get boundaries from predicted solid state (ss1)
-        # solve for predicted fluid state (fs1) using initial fluid state (fs0) and boundaries
-        # solve for solid forces from predicted fluid state (fs1) and boundaries
-        # solve for colors from predicted fluid state (fs1) and boundaries
-        # shade colors from fluids and solids (previous colors may not be needed)
+        nonlocal spheres_ss0, spheres_ss1
+        nonlocal cell_velocities_0, cell_velocities_1
+        nonlocal cell_colors_0, cell_colors_1
+
+        for _ in range(substeps):
+
+            # get old boundaries from initial solid state
+            build_bounds(command_encoder, spheres_ss0, cell_blocked_old)
+
+            # predict initial solid state using previous solid forces
+            predict_ss.kernel.dispatch(
+                thread_count=[num_spheres, 1, 1],
+                command_encoder=command_encoder,
+                numSpheres=num_spheres,
+                spheres=spheres_ss0,
+                forces=total_forces,
+                dt=dt,
+                spheresOut=spheres_ss1)
+            command_encoder.global_barrier()
+
+            for _ in range(coupling_iterations):
+
+                # get boundaries from predicted solid state
+                build_bounds(command_encoder, spheres_ss1, cell_blocked)
+
+                # solve temporary fluid state using initial fluid state and predicted boundaries
+                temp_pressure = predict_fs(command_encoder, cell_velocities_0, velocity_temporary, cell_blocked, spheres_ss1)
+
+                # solve solid forces from temporary fluid state
+                get_forces.kernel.dispatch(
+                    thread_count=[num_spheres, 1, 1],
+                    command_encoder=command_encoder,
+                    containerDimensions=container_dimensions,
+                    gridStart=grid_start,
+                    cellSize=cell_size,
+                    cellVelocities=velocity_temporary,
+                    cellPressures=temp_pressure,
+                    numSpheres=num_spheres,
+                    spheres=spheres_ss1,
+                    fluidDensity=fluid_density,
+                    dynamicViscosity=dynamic_viscosity,
+                    dt=dt,
+                    cellBlocked=cell_blocked,
+                    forcesOut=fluid_forces)
+                command_encoder.global_barrier()
+
+                # combine external and fluid forces
+                combine_forces.kernel.dispatch(
+                    thread_count=[num_spheres, 1, 1],
+                    command_encoder=command_encoder,
+                    numSpheres=num_spheres,
+                    externalForces=external_forces,
+                    fluidForces=fluid_forces,
+                    forcesOut=total_forces)
+                command_encoder.global_barrier()
+
+                # update predicted solid state from initial solid state and solid forces
+                predict_ss.kernel.dispatch(
+                    thread_count=[num_spheres, 1, 1],
+                    command_encoder=command_encoder,
+                    numSpheres=num_spheres,
+                    spheres=spheres_ss0,
+                    forces=total_forces,
+                    dt=dt,
+                    spheresOut=spheres_ss1)
+                command_encoder.global_barrier()
+
+            # get final boundaries from predicted solid state
+            build_bounds(command_encoder, spheres_ss1, cell_blocked)
+
+            # solve final fluid state using initial fluid state and final boundaries
+            final_pressure = predict_fs(command_encoder, cell_velocities_0, cell_velocities_1, cell_blocked, spheres_ss1)
+
+            # solve final solid forces from final fluid state
+            get_forces.kernel.dispatch(
+                thread_count=[num_spheres, 1, 1],
+                command_encoder=command_encoder,
+                containerDimensions=container_dimensions,
+                gridStart=grid_start,
+                cellSize=cell_size,
+                cellVelocities=cell_velocities_1,
+                cellPressures=final_pressure,
+                numSpheres=num_spheres,
+                spheres=spheres_ss1,
+                fluidDensity=fluid_density,
+                dynamicViscosity=dynamic_viscosity,
+                dt=dt,
+                cellBlocked=cell_blocked,
+                forcesOut=fluid_forces)
+            command_encoder.global_barrier()
+
+            # combine external and final fluid forces for the next timestep
+            combine_forces.kernel.dispatch(
+                thread_count=[num_spheres, 1, 1],
+                command_encoder=command_encoder,
+                numSpheres=num_spheres,
+                externalForces=external_forces,
+                fluidForces=fluid_forces,
+                forcesOut=total_forces)
+            command_encoder.global_barrier()
+
+            # calculate colors from final fluid state and old boundaries
+            get_colors.kernel.dispatch(
+                thread_count=[nx, ny, nz],
+                command_encoder=command_encoder,
+                containerDimensions=container_dimensions,
+                gridStart=grid_start,
+                cellSize=cell_size,
+                cellVelocities=cell_velocities_1,
+                cellPressures=final_pressure,
+                cellColors=cell_colors_0,
+                oldCellBlocked=cell_blocked_old,
+                colorsOut=cell_colors_1)
+            command_encoder.global_barrier()
+
+            # store predicted solid state, fluid state and colors for next substep
+            spheres_ss0, spheres_ss1 = spheres_ss1, spheres_ss0
+            cell_velocities_0, cell_velocities_1 = cell_velocities_1, cell_velocities_0
+            cell_colors_0, cell_colors_1 = cell_colors_1, cell_colors_0
+
     run_final(app, step, args)
