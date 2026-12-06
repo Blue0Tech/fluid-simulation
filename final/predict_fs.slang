@@ -15,7 +15,8 @@ void apply_forces(
     float3 velocity = float3(0.0, 0.0, 0.0);
     uint cellIndex = tid.x + tid.y * containerDimensions.x + tid.z * containerDimensions.x * containerDimensions.y;
     if (cellBlocked[cellIndex] == -1) {
-        velocity.y = -9.81 * dt;
+        // velocity.y = -9.81 * dt; // gravity applies
+        velocity.y = 0.0; // intentional - treat fluid as if in vacuum
     } else {
         velocity = spheres[cellBlocked[cellIndex]].velocity;
     }
@@ -43,6 +44,10 @@ float3 get_diffusion_neighbor(
             ghostVelocity.z = -ghostVelocity.z;
         return ghostVelocity;
     }
+    // // outside container: stationary, no-slip wall
+    // if (any(neighborCoord < 0) || any(neighborCoord >= dims)) {
+    //     return -centerVelocityIter;
+    // }
     int neighborIndex = neighborCoord.x + neighborCoord.y * dims.x + neighborCoord.z * dims.x * dims.y;
     int sphereId = cellBlocked[neighborIndex];
     if (sphereId == -1) return cellVelocitiesIter[neighborIndex];
@@ -203,6 +208,12 @@ void pressure_jacobi(
     cellPressuresOut[index] = (pressureSum - cellDivergence[index]) / denominator;
 }
 
+float pressure_gradient_component(float pMinus, bool hasMinus, float pPlus, bool hasPlus, float pCenter, float h) {
+    if (!hasMinus) pMinus = pCenter;
+    if (!hasPlus) pPlus = pCenter;
+    return (pPlus - pMinus) / (2.0 * h);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 8)]
 void correct_velocity(
@@ -227,19 +238,19 @@ void correct_velocity(
     int3 dims = int3(containerDimensions);
     float centerPressure = cellPressures[index];
     // get six neighbouring pressures
-    bool isFluid;
-    float pLeft = get_pressure_neighbor(c + int3(-1, 0, 0), dims, centerPressure, cellPressures, cellBlocked, isFluid);
-    float pRight = get_pressure_neighbor(c + int3(1, 0, 0), dims, centerPressure, cellPressures, cellBlocked, isFluid);
-    float pBottom = get_pressure_neighbor(c + int3(0, -1, 0), dims, centerPressure, cellPressures, cellBlocked, isFluid);
-    float pTop = get_pressure_neighbor(c + int3(0, 1, 0), dims, centerPressure, cellPressures, cellBlocked, isFluid);
-    float pBack = get_pressure_neighbor(c + int3(0, 0, -1), dims, centerPressure, cellPressures, cellBlocked, isFluid);
-    float pFront = get_pressure_neighbor(c + int3(0, 0, 1), dims, centerPressure, cellPressures, cellBlocked, isFluid);
+    bool hasLeft, hasRight;
+    bool hasBottom, hasTop;
+    bool hasBack, hasFront;
+    float pLeft = get_pressure_neighbor(c + int3(-1, 0, 0), dims, centerPressure, cellPressures, cellBlocked, hasLeft);
+    float pRight = get_pressure_neighbor(c + int3(1, 0, 0), dims, centerPressure, cellPressures, cellBlocked, hasRight);
+    float pBottom = get_pressure_neighbor(c + int3(0, -1, 0), dims, centerPressure, cellPressures, cellBlocked, hasBottom);
+    float pTop = get_pressure_neighbor(c + int3(0, 1, 0), dims, centerPressure, cellPressures, cellBlocked, hasTop);
+    float pBack = get_pressure_neighbor(c + int3(0, 0, -1), dims, centerPressure, cellPressures, cellBlocked, hasBack);
+    float pFront = get_pressure_neighbor(c + int3(0, 0, 1), dims, centerPressure, cellPressures, cellBlocked, hasFront);
     // calculate central pressure gradient
-    float3 pressureGradient = float3(
-        (pRight - pLeft) / (2.0 * cellSize.x),
-        (pTop - pBottom) / (2.0 * cellSize.y),
-        (pFront - pBack) / (2.0 * cellSize.z)
-    );
+    float3 pressureGradient = float3(pressure_gradient_component(pLeft, hasLeft, pRight, hasRight, centerPressure, cellSize.x),
+        pressure_gradient_component(pBottom, hasBottom, pTop, hasTop, centerPressure, cellSize.y),
+        pressure_gradient_component(pBack, hasBack, pFront, hasFront, centerPressure, cellSize.z));
     // subtract pressure gradient from velocity
     cellVelocitiesOut[index] = cellVelocitiesIn[index] - pressureGradient;
 }
@@ -265,6 +276,26 @@ bool samVel(
     return samFluVel(p, dims, gridStart, h, vels, blocked, result);
 }
 
+float3 reflect_backtrace(
+    float3 p,
+    float3 minPosition,
+    float3 maxPosition,
+    out float3 reflectionSign) {
+    float3 span = max(
+        maxPosition - minPosition,
+        float3(1e-6, 1e-6, 1e-6)
+    );
+    // position relative to lower boundary
+    float3 q = (p - minPosition) / span;
+    float3 tile = floor(q);
+    float3 f = q - tile;
+    float3 odd = tile - 2.0 * floor(tile * 0.5);
+    // revert flips
+    float3 folded = lerp(f, 1.0 - f, odd);
+    reflectionSign = 1.0 - 2.0 * odd;
+    return minPosition + folded * span;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 8)]
 void advect_velocity(
@@ -287,11 +318,13 @@ void advect_velocity(
     float3 position = gridStart + (float3(tid) + 0.5) * cellSize;
     float3 velocity = cellVelocitiesIn[index];
     float3 backPosition = position - velocity * dt;
-    float3 minPosition = gridStart + 0.5 * cellSize;
-    float3 maxPosition = gridStart + (float3(containerDimensions) - 0.5) * cellSize;
-    backPosition = clamp(backPosition, minPosition, maxPosition);
+    float3 minPosition = gridStart;
+    float3 maxPosition = gridStart + float3(containerDimensions) * cellSize;
+    float3 reflectionSign;
+    backPosition = reflect_backtrace(backPosition, minPosition, maxPosition, reflectionSign);
     float3 advectedVelocity;
-    if (samVel(backPosition, containerDimensions, gridStart, cellSize, cellVelocitiesIn, cellBlocked, spheres, advectedVelocity)) {
+    if (samVel(backPosition, containerDimensions, gridStart, cellSize, cellVelocitiesIn, cellBlocked, spheres, advectedVelocity)){
+        advectedVelocity *= reflectionSign;
         cellVelocitiesOut[index] = advectedVelocity;
     } else cellVelocitiesOut[index] = velocity;
 }

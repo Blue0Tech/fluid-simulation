@@ -48,7 +48,7 @@ void get_forces (uint tid : SV_DispatchThreadID,
     float dt,
     StructuredBuffer<int> cellBlocked,
     RWStructuredBuffer<float3> forcesOut) {
-    if (tid >= numSpheres) { // does tid actually go up to this as expected?
+    if (tid >= numSpheres) { //  actually go up to this as expected?
         return;
     }
     Sphere sphere = spheres[tid];
@@ -84,10 +84,11 @@ void get_forces (uint tid : SV_DispatchThreadID,
                 float area = cellVolume / projectedWidth;
                 float pressure = fluidDensity * cellPressures[cellIndex] / dt;
                 float3 pressureForce = -pressure * area * normal;
+                totalForce += pressureForce;
                 float3x3 velJ;
                 if(!samVelJ(surfacePosition, sphere, containerDimensions, gridStart, cellSize, cellVelocities, cellBlocked, velJ)) continue;
                 float3 viscousForce = dynamicViscosity * area * mul(velJ + transpose(velJ), normal);
-                totalForce += pressureForce + viscousForce;
+                totalForce += viscousForce;
             }
         }
     }

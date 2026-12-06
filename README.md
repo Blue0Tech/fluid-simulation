@@ -1,6 +1,15 @@
 # Final project
 This is the CSE 167 Fall 26 final project, by Pruthvi Shrikaanth and Tanaya Joshi. It is a fluid simulation with solids passing through it.
 
+# Run final project scene
+To run the scene in `scenes/final/final_scene.py` enter `uv run python main.py final scenes/final/final_scene.py`. 
+To save it, enter `uv run python main.py final scenes/final/test_scene.py -output ./testoutput.mp4 -duration 5 -fps 30`.
+
+# Playing with the final project
+Plenty of alternate implementations and modifiable toggles have been placed to help you. Feel free to explore the code base, 
+explore between different boundaries for solids, solid bleeding, particles mixing settings and more! 
+The scene also has some parameters and helpers so you can get started.
+
 # balboa
 UCSD CSE 167 codebase
 https://cseweb.ucsd.edu/~tzli/cse167/

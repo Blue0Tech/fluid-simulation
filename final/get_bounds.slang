@@ -19,7 +19,7 @@ void get_bounds(uint tid : SV_DispatchThreadID,
     uint numSpheres,
     StructuredBuffer<Sphere> spheres,
     RWStructuredBuffer<int> cellBlocked) {
-    if (tid >= numSpheres) { // does tid actually go up to this as expected?
+    if (tid >= numSpheres) {
         return;
     }
     Sphere sphere = spheres[tid];

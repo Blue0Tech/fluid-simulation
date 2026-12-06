@@ -19,8 +19,10 @@ void predict_ss (uint tid : SV_DispatchThreadID,
     StructuredBuffer<Sphere> spheres,
     StructuredBuffer<float3> forces,
     float dt,
+    float3 boundsMin, // container extent; the sphere is kept inside it
+    float3 boundsMax,
     RWStructuredBuffer<Sphere> spheresOut) {
-    if (tid >= numSpheres) { // does tid actually go up to this as expected?
+    if (tid >= numSpheres) {
         return;
     }
     Sphere sphere = spheres[tid];
@@ -28,5 +30,20 @@ void predict_ss (uint tid : SV_DispatchThreadID,
     float3 acceleration = force / sphere.mass;
     sphere.velocity += acceleration * dt;
     sphere.center += sphere.velocity * dt;
+    // uncomment below for container wall adherence
+    // // (inelastic or (super)elastic (at risk of instability)) collision with container walls
+    // float3 lo = boundsMin + sphere.radius;
+    // float3 hi = boundsMax - sphere.radius;
+    // for (int a = 0; a < 3; a++) {
+    //     if (sphere.center[a] < lo[a]) {
+    //         sphere.center[a] = lo[a];
+    //         // sphere.velocity[a] = max(sphere.velocity[a], 0.0); // inelastic collision
+    //         sphere.velocity[a] *= -2.5; // (super)elastic collision
+    //     } else if (sphere.center[a] > hi[a]) {
+    //         sphere.center[a] = hi[a];
+    //         // sphere.velocity[a] = min(sphere.velocity[a], 0.0); // inelastic collision
+    //         sphere.velocity[a] *= -2.5; // (super)elastic collision
+    //     }
+    // }
     spheresOut[tid] = sphere;
 }

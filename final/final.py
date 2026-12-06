@@ -52,7 +52,7 @@ def render_final(args):
     advect_velocity = device.load_compute_shader(app.device, 'final/predict_fs.slang', 'advect_velocity')
     get_forces = device.load_compute_shader(app.device, 'final/get_forces.slang', 'get_forces')
     get_colors = device.load_compute_shader(app.device, 'final/get_colors.slang', 'get_colors')
-    # paint_cols is not loaded yet because it is not implemented
+    paint_cols = device.load_compute_shader(app.device, 'final/paint_cols.slang', 'paint_cols')
 
     # scene parameters
     nx, ny, nz = scene['container_dimensions']
@@ -61,6 +61,11 @@ def render_final(args):
     cell_size = spy.float3(*scene['cell_size'])
     num_cells = nx * ny * nz
     num_spheres = len(scene['fluid_spheres'])
+    bounds_min = grid_start
+    bounds_max = spy.float3(
+        scene['grid_start'][0] + nx * scene['cell_size'][0],
+        scene['grid_start'][1] + ny * scene['cell_size'][1],
+        scene['grid_start'][2] + nz * scene['cell_size'][2])
     fluid_density = float(scene['fluid_density'])
     dynamic_viscosity = float(scene['dynamic_viscosity'])
     dt = FRAME_DT / scene.get('substeps', 1)
@@ -299,6 +304,63 @@ def render_final(args):
 
         return pressure_src
 
+    old_img = app.color_image
+    app.color_image = app.device.create_texture(
+        width=old_img.width,
+        height=old_img.height,
+        format=old_img.format,
+        usage=(spy.TextureUsage.render_target |
+               spy.TextureUsage.shader_resource |
+               spy.TextureUsage.unordered_access |
+               spy.TextureUsage.copy_source),
+    )
+    app.color_view = app.color_image.create_view()
+    app.render_pass_desc = spy.RenderPassDesc({
+        'color_attachments': [spy.RenderPassColorAttachment({
+            'view': app.color_view,
+            'load_op': spy.LoadOp.clear,
+            'store_op': spy.StoreOp.store,
+            'clear_value': spy.float4(0.2, 0.2, 0.5, 1.0),
+        })],
+        'depth_stencil_attachment': spy.RenderPassDepthStencilAttachment({
+            'view': app.depth_view,
+            'depth_load_op': spy.LoadOp.clear,
+            'depth_store_op': spy.StoreOp.dont_care,
+            'depth_clear_value': 1.0,
+        }),
+    })
+
+    # camera for the ray marcher (same camera the raster viewer uses)
+    inv_view_proj = spy.float4x4(np.linalg.inv(np.array(app.MVP.to_numpy(), dtype=np.float32).reshape(4, 4)))
+    cam_pos = spy.float3(*scene.get('cam_pos', (0.0, 0.0, 0.0)))
+    light_dir = np.array([0.4, 0.8, -0.6], dtype=np.float32)
+    light_dir = spy.float3(*(light_dir / np.linalg.norm(light_dir)))
+
+    def paint(command_encoder):
+        paint_cols.kernel.dispatch(
+            thread_count=[app.color_image.width, app.color_image.height, 1],
+            command_encoder=command_encoder,
+            containerDimensions=container_dimensions,
+            gridStart=grid_start,
+            cellSize=cell_size,
+            cellColors=cell_colors_0,
+            numSpheres=num_spheres,
+            spheres=spheres_ss0,
+            cellBlocked=cell_blocked,
+            invViewProj=inv_view_proj,
+            camPos=cam_pos,
+            lightDir=light_dir,
+            image=app.color_image)
+        command_encoder.global_barrier()
+
+    # Run after the raster pass (which clears the target) every time the frame
+    # is drawn, including while the simulation is paused.
+    raster_draw = app.draw
+    def draw_with_fluid(command_encoder):
+        raster_draw(command_encoder)
+        paint(command_encoder)
+    app.draw = draw_with_fluid
+
     def step(command_encoder):
         nonlocal spheres_ss0, spheres_ss1
         nonlocal cell_velocities_0, cell_velocities_1
@@ -317,6 +379,8 @@ def render_final(args):
                 spheres=spheres_ss0,
                 forces=total_forces,
                 dt=dt,
+                boundsMin=bounds_min,
+                boundsMax=bounds_max,
                 spheresOut=spheres_ss1)
             command_encoder.global_barrier()
 
@@ -364,6 +428,8 @@ def render_final(args):
                     spheres=spheres_ss0,
                     forces=total_forces,
                     dt=dt,
+                    boundsMin=bounds_min,
+                    boundsMax=bounds_max,
                     spheresOut=spheres_ss1)
                 command_encoder.global_barrier()
 
@@ -412,6 +478,8 @@ def render_final(args):
                 cellPressures=final_pressure,
                 cellColors=cell_colors_0,
                 oldCellBlocked=cell_blocked_old,
+                dt=dt,
+                spheres=spheres_ss1,
                 colorsOut=cell_colors_1)
             command_encoder.global_barrier()
 
